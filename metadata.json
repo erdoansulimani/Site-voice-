@@ -1,0 +1,6 @@
+{
+  "name": "E.D.I.T.H. — Erdoan Sulimani",
+  "description": "Multilingual AI voice assistant representing Erdoan Sulimani for international V.I.E business development opportunities.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
