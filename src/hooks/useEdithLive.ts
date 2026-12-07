@@ -7,6 +7,8 @@ export type LiveConnectionState =
   | "connected"
   | "error";
 
+export type TransportMode = "websocket" | "http";
+
 export interface TranscriptEntry {
   id: string;
   speaker: "user" | "edith";
@@ -62,13 +64,7 @@ function unlockAudioContextSync(ctx: AudioContext): void {
   }
 }
 
-function float32ToInt16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, float32[i]));
-    int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-  }
-  const bytes = new Uint8Array(int16.buffer);
+function uint8ToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -76,6 +72,57 @@ function float32ToInt16Base64(float32: Float32Array): string {
     binary += String.fromCharCode(...slice);
   }
   return btoa(binary);
+}
+
+function float32ToInt16Base64(float32: Float32Array): string {
+  const int16 = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, float32[i]));
+    int16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return uint8ToBase64(new Uint8Array(int16.buffer));
+}
+
+function encodeFloat32ArrayToWavBase64(
+  samples: Float32Array,
+  sampleRate = 16000
+): string {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(
+      offset,
+      clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff,
+      true
+    );
+    offset += 2;
+  }
+
+  return uint8ToBase64(new Uint8Array(buffer));
 }
 
 function resampleTo16kHz(
@@ -111,6 +158,15 @@ function base64PcmToFloat32(base64: string): Float32Array {
   return float32;
 }
 
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 function formatTime(): string {
   return new Date().toLocaleTimeString([], {
     hour: "2-digit",
@@ -121,6 +177,8 @@ function formatTime(): string {
 export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const [connectionState, setConnectionState] =
     useState<LiveConnectionState>("idle");
+  const [transportMode, setTransportMode] =
+    useState<TransportMode>("websocket");
   const [isMuted, setIsMuted] = useState(false);
   const [hasMicrophone, setHasMicrophone] = useState(true);
   const [micNotice, setMicNotice] = useState<string | null>(null);
@@ -133,6 +191,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const [outputLevel, setOutputLevel] = useState(0);
 
   const connectionStateRef = useRef<LiveConnectionState>("idle");
+  const transportModeRef = useRef<TransportMode>("websocket");
   const wsRef = useRef<WebSocket | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
@@ -143,15 +202,32 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const nextStartTimeRef = useRef<number>(0);
   const isMutedRef = useRef<boolean>(false);
+  const isSpeakingRef = useRef<boolean>(false);
   const languageRef = useRef<LanguageOption["code"]>(initialLang);
   const rafRef = useRef<number | null>(null);
+  const transcriptRef = useRef<TranscriptEntry[]>([]);
+
+  // HTTP VAD buffer state (used only when WebSocket upgrades are unavailable)
+  const vadBufferRef = useRef<Float32Array[]>([]);
+  const vadIsCapturingRef = useRef<boolean>(false);
+  const vadLastSpeechAtRef = useRef<number>(0);
+  const httpInFlightRef = useRef<boolean>(false);
 
   const currentUserTurnIdRef = useRef<string | null>(null);
   const currentEdithTurnIdRef = useRef<string | null>(null);
 
+  useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
+
   const setConnState = useCallback((next: LiveConnectionState) => {
     connectionStateRef.current = next;
     setConnectionState(next);
+  }, []);
+
+  const setMode = useCallback((next: TransportMode) => {
+    transportModeRef.current = next;
+    setTransportMode(next);
   }, []);
 
   const stopPlaybackQueue = useCallback(() => {
@@ -164,6 +240,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     }
     activeSourcesRef.current.clear();
     nextStartTimeRef.current = 0;
+    isSpeakingRef.current = false;
     setIsSpeaking(false);
     setOutputLevel(0);
   }, []);
@@ -226,8 +303,12 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       }
     }
 
+    vadBufferRef.current = [];
+    vadIsCapturingRef.current = false;
+    httpInFlightRef.current = false;
     setInputLevel(0);
     setOutputLevel(0);
+    isSpeakingRef.current = false;
     setIsSpeaking(false);
     currentUserTurnIdRef.current = null;
     currentEdithTurnIdRef.current = null;
@@ -284,7 +365,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     []
   );
 
-  const playAudioChunk = useCallback((base64Audio: string) => {
+  const playPcmAudioChunk = useCallback((base64Audio: string) => {
     const outputCtx = outputCtxRef.current;
     const analyser = analyserRef.current;
     if (!outputCtx || !analyser) return;
@@ -296,7 +377,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     const samples = base64PcmToFloat32(base64Audio);
     if (samples.length === 0) return;
 
-    // Gemini Live always emits 24kHz mono PCM; Web Audio resamples if hardware rate differs
     const buffer = outputCtx.createBuffer(1, samples.length, 24000);
     buffer.getChannelData(0).set(samples);
 
@@ -309,11 +389,13 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     nextStartTimeRef.current = startAt + buffer.duration;
 
     activeSourcesRef.current.add(source);
+    isSpeakingRef.current = true;
     setIsSpeaking(true);
 
     source.onended = () => {
       activeSourcesRef.current.delete(source);
       if (activeSourcesRef.current.size === 0) {
+        isSpeakingRef.current = false;
         setIsSpeaking(false);
         setOutputLevel(0);
       }
@@ -322,19 +404,181 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     source.start(startAt);
   }, []);
 
+  const playWavAudio = useCallback(async (base64Wav: string) => {
+    const outputCtx = outputCtxRef.current;
+    const analyser = analyserRef.current;
+    if (!outputCtx || !analyser) return;
+
+    if (outputCtx.state === "suspended") {
+      await outputCtx.resume().catch(() => {});
+    }
+
+    try {
+      const arrayBuf = base64ToArrayBuffer(base64Wav);
+      const audioBuffer = await outputCtx.decodeAudioData(arrayBuf);
+      const source = outputCtx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(analyser);
+
+      activeSourcesRef.current.add(source);
+      isSpeakingRef.current = true;
+      setIsSpeaking(true);
+
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0) {
+          isSpeakingRef.current = false;
+          setIsSpeaking(false);
+          setOutputLevel(0);
+        }
+      };
+
+      source.start(0);
+    } catch {
+      // Fallback to HTMLAudioElement if decodeAudioData fails
+      try {
+        const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
+        isSpeakingRef.current = true;
+        setIsSpeaking(true);
+        audio.onended = () => {
+          isSpeakingRef.current = false;
+          setIsSpeaking(false);
+          setOutputLevel(0);
+        };
+        await audio.play();
+      } catch (err) {
+        console.error("Failed to play WAV fallback audio:", err);
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+      }
+    }
+  }, []);
+
+  const buildHistoryPayload = useCallback(() => {
+    return transcriptRef.current.slice(-10).map((entry) => ({
+      role: entry.speaker === "edith" ? ("model" as const) : ("user" as const),
+      text: entry.text,
+    }));
+  }, []);
+
+  const sendHttpTextTurn = useCallback(
+    async (text: string) => {
+      if (httpInFlightRef.current) return;
+      httpInFlightRef.current = true;
+      try {
+        const res = await fetch("/api/voice-turn", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            language: languageRef.current,
+            history: buildHistoryPayload(),
+          }),
+        });
+        const data = (await res.json()) as {
+          replyText?: string;
+          audioWavBase64?: string | null;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        if (data.replyText) {
+          currentUserTurnIdRef.current = null;
+          currentEdithTurnIdRef.current = null;
+          appendTranscriptDelta("edith", data.replyText);
+        }
+        if (data.audioWavBase64) {
+          await playWavAudio(data.audioWavBase64);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Voice turn failed. Please retry.";
+        setErrorMessage(msg);
+      } finally {
+        httpInFlightRef.current = false;
+      }
+    },
+    [appendTranscriptDelta, buildHistoryPayload, playWavAudio]
+  );
+
+  const flushVadUtterance = useCallback(async () => {
+    const chunks = vadBufferRef.current;
+    vadBufferRef.current = [];
+    vadIsCapturingRef.current = false;
+
+    if (chunks.length === 0 || httpInFlightRef.current) return;
+
+    let totalLen = 0;
+    for (const c of chunks) totalLen += c.length;
+    // Ignore tiny clicks (< 0.35s at 16kHz)
+    if (totalLen < 5600) return;
+
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+
+    const audioWavBase64 = encodeFloat32ArrayToWavBase64(merged, 16000);
+    httpInFlightRef.current = true;
+
+    try {
+      const res = await fetch("/api/voice-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioWavBase64,
+          language: languageRef.current,
+          history: buildHistoryPayload(),
+        }),
+      });
+      const data = (await res.json()) as {
+        userTranscript?: string;
+        replyText?: string;
+        audioWavBase64?: string | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (data.userTranscript) {
+        currentUserTurnIdRef.current = null;
+        appendTranscriptDelta("user", data.userTranscript);
+      }
+      if (data.replyText) {
+        currentEdithTurnIdRef.current = null;
+        appendTranscriptDelta("edith", data.replyText);
+      }
+      if (data.audioWavBase64) {
+        await playWavAudio(data.audioWavBase64);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Voice audio upload failed.";
+      setErrorMessage(msg);
+    } finally {
+      httpInFlightRef.current = false;
+    }
+  }, [appendTranscriptDelta, buildHistoryPayload, playWavAudio]);
+
   const setupMicPipeline = useCallback(
     async (inputCtx: AudioContext, stream: MediaStream) => {
       const source = inputCtx.createMediaStreamSource(stream);
 
       const handlePcmFrame = (rawChannel: Float32Array) => {
-        if (
-          !wsRef.current ||
-          wsRef.current.readyState !== WebSocket.OPEN ||
-          isMutedRef.current
-        ) {
+        if (isMutedRef.current || connectionStateRef.current !== "connected") {
           setInputLevel(0);
           return;
         }
+
+        // Prevent echo loop in HTTP mode while E.D.I.T.H. is speaking
+        if (transportModeRef.current === "http" && isSpeakingRef.current) {
+          setInputLevel(0);
+          return;
+        }
+
         let sum = 0;
         for (let i = 0; i < rawChannel.length; i++) {
           sum += rawChannel[i] * rawChannel[i];
@@ -343,8 +587,32 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         setInputLevel(Math.min(1, rms * 4.5));
 
         const pcm16k = resampleTo16kHz(rawChannel, inputCtx.sampleRate);
-        const base64 = float32ToInt16Base64(pcm16k);
-        wsRef.current.send(JSON.stringify({ type: "audio", audio: base64 }));
+
+        if (transportModeRef.current === "websocket") {
+          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            const base64 = float32ToInt16Base64(pcm16k);
+            wsRef.current.send(
+              JSON.stringify({ type: "audio", audio: base64 })
+            );
+          }
+          return;
+        }
+
+        // HTTP Voice Mode: simple energy VAD to segment spoken turns
+        const now = performance.now();
+        if (rms > 0.018) {
+          vadIsCapturingRef.current = true;
+          vadLastSpeechAtRef.current = now;
+        }
+
+        if (vadIsCapturingRef.current) {
+          vadBufferRef.current.push(pcm16k);
+          const silenceDuration = now - vadLastSpeechAtRef.current;
+          // Flush after 1.1s of silence or max ~12s utterance
+          if (silenceDuration > 1100 || vadBufferRef.current.length > 96) {
+            void flushVadUtterance();
+          }
+        }
       };
 
       if (inputCtx.audioWorklet) {
@@ -367,7 +635,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           };
           workletNodeRef.current = workletNode;
           source.connect(workletNode);
-          // Connect to a silent gain node so the worklet stays active across all browsers
           const silentGain = inputCtx.createGain();
           silentGain.gain.value = 0;
           workletNode.connect(silentGain);
@@ -389,7 +656,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       processor.connect(silentGain);
       silentGain.connect(inputCtx.destination);
     },
-    []
+    [flushVadUtterance]
   );
 
   const connect = useCallback(
@@ -405,8 +672,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       setMicNotice(null);
       setConnState("connecting");
 
-      // CRITICAL: Create and unlock AudioContexts synchronously inside the user's click
-      // gesture BEFORE any await, otherwise browser autoplay policy suspends audio output.
+      // Synchronously unlock AudioContext on user gesture BEFORE any await
       const outputCtx = createAudioContext(24000);
       const inputCtx = createAudioContext(16000);
       unlockAudioContextSync(outputCtx);
@@ -440,7 +706,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       };
       rafRef.current = requestAnimationFrame(pollOutputLevel);
 
-      // Try to acquire microphone; if denied or missing, continue in text + voice-output mode
       let stream: MediaStream | null = null;
       if (navigator.mediaDevices?.getUserMedia) {
         try {
@@ -469,14 +734,48 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         );
       }
 
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(
-        `${protocol}//${window.location.host}/live?lang=${languageRef.current}`
-      );
-      wsRef.current = ws;
+      const activateHttpFallback = async () => {
+        setMode("http");
+        setConnState("connected");
+        await outputCtx.resume().catch(() => {});
+        if (stream) {
+          await inputCtx.resume().catch(() => {});
+          await setupMicPipeline(inputCtx, stream);
+        }
+        if (optionalInitialPrompt) {
+          await sendHttpTextTurn(optionalInitialPrompt);
+        }
+      };
 
+      // Try real-time Gemini Live WebSocket first; if deployment proxy blocks WS, fall back seamlessly to HTTP voice mode
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(
+          `${protocol}//${window.location.host}/live?lang=${languageRef.current}`
+        );
+      } catch {
+        await activateHttpFallback();
+        return;
+      }
+
+      wsRef.current = ws;
       let receivedReady = false;
       let receivedServerError = false;
+      let switchedToHttp = false;
+
+      const wsTimeout = window.setTimeout(() => {
+        if (!receivedReady && !receivedServerError && !switchedToHttp) {
+          switchedToHttp = true;
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          wsRef.current = null;
+          void activateHttpFallback();
+        }
+      }, 4500);
 
       ws.onmessage = async (event) => {
         const msg = JSON.parse(event.data) as {
@@ -488,7 +787,9 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         };
 
         if (msg.type === "ready") {
+          window.clearTimeout(wsTimeout);
           receivedReady = true;
+          setMode("websocket");
           if (msg.voice) setActiveVoice(msg.voice);
           setConnState("connected");
 
@@ -504,7 +805,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
             );
           }
         } else if (msg.type === "audio" && msg.audio) {
-          playAudioChunk(msg.audio);
+          playPcmAudioChunk(msg.audio);
         } else if (msg.type === "inputTranscript" && msg.text) {
           appendTranscriptDelta("user", msg.text);
         } else if (msg.type === "outputTranscript" && msg.text) {
@@ -516,6 +817,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           currentUserTurnIdRef.current = null;
           currentEdithTurnIdRef.current = null;
         } else if (msg.type === "error") {
+          window.clearTimeout(wsTimeout);
           receivedServerError = true;
           setErrorMessage(
             msg.message || "Voice session encountered an error."
@@ -523,24 +825,39 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           setConnState("error");
           cleanupResources();
         } else if (msg.type === "closed") {
+          window.clearTimeout(wsTimeout);
           setConnState("idle");
           cleanupResources();
         }
       };
 
       ws.onerror = () => {
+        window.clearTimeout(wsTimeout);
+        if (!receivedReady && !receivedServerError && !switchedToHttp) {
+          switchedToHttp = true;
+          wsRef.current = null;
+          void activateHttpFallback();
+          return;
+        }
         receivedServerError = true;
         setErrorMessage(
-          "Unable to connect to the live voice server. Please retry."
+          "Voice connection was interrupted. Please retry."
         );
         setConnState("error");
         cleanupResources();
       };
 
       ws.onclose = (event) => {
+        window.clearTimeout(wsTimeout);
+        if (switchedToHttp) return;
+        if (!receivedReady && !receivedServerError) {
+          switchedToHttp = true;
+          wsRef.current = null;
+          void activateHttpFallback();
+          return;
+        }
         if (
           !receivedServerError &&
-          !receivedReady &&
           event.code !== 1000 &&
           event.code !== 1005
         ) {
@@ -557,8 +874,10 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     [
       appendTranscriptDelta,
       cleanupResources,
-      playAudioChunk,
+      playPcmAudioChunk,
+      sendHttpTextTurn,
       setConnState,
+      setMode,
       setupMicPipeline,
       stopPlaybackQueue,
     ]
@@ -581,7 +900,11 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const changeLanguage = useCallback((nextLang: LanguageOption["code"]) => {
     setLanguage(nextLang);
     languageRef.current = nextLang;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (
+      transportModeRef.current === "websocket" &&
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN
+    ) {
       wsRef.current.send(
         JSON.stringify({ type: "language", language: nextLang })
       );
@@ -595,7 +918,13 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       if (outputCtxRef.current) {
         unlockAudioContextSync(outputCtxRef.current);
       }
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+
+      if (
+        connectionStateRef.current === "connected" &&
+        transportModeRef.current === "websocket" &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
         currentUserTurnIdRef.current = null;
         currentEdithTurnIdRef.current = null;
         setTranscript((prev) => [
@@ -608,6 +937,22 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           },
         ]);
         wsRef.current.send(JSON.stringify({ type: "text", text: trimmed }));
+      } else if (
+        connectionStateRef.current === "connected" &&
+        transportModeRef.current === "http"
+      ) {
+        currentUserTurnIdRef.current = null;
+        currentEdithTurnIdRef.current = null;
+        setTranscript((prev) => [
+          ...prev,
+          {
+            id: `user-${Date.now()}`,
+            speaker: "user",
+            text: trimmed,
+            timestamp: formatTime(),
+          },
+        ]);
+        void sendHttpTextTurn(trimmed);
       } else {
         setTranscript((prev) => [
           ...prev,
@@ -618,10 +963,10 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
             timestamp: formatTime(),
           },
         ]);
-        connect(trimmed);
+        void connect(trimmed);
       }
     },
-    [connect]
+    [connect, sendHttpTextTurn]
   );
 
   const clearTranscript = useCallback(() => {
@@ -630,6 +975,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
 
   return {
     connectionState,
+    transportMode,
     isMuted,
     hasMicrophone,
     micNotice,

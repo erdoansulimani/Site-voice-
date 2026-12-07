@@ -5,19 +5,41 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, type LiveServerMessage } from "@google/genai";
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  type LiveServerMessage,
+} from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Dedicated v1beta client for Gemini Live API (BidiGenerateContent) and voices.list
-let cachedLiveAi: GoogleGenAI | null = null;
+let cachedAi: GoogleGenAI | null = null;
+let cachedV1BetaAi: GoogleGenAI | null = null;
 
-function getLiveAi(): GoogleGenAI | null {
+function getAi(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
-  if (!cachedLiveAi) {
-    cachedLiveAi = new GoogleGenAI({
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedAi;
+}
+
+// Dedicated v1beta client for Gemini Live API (BidiGenerateContent), /voices, and TTS
+function getV1BetaAi(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  if (!cachedV1BetaAi) {
+    cachedV1BetaAi = new GoogleGenAI({
       apiKey,
       apiVersion: "v1beta",
       httpOptions: {
@@ -27,10 +49,13 @@ function getLiveAi(): GoogleGenAI | null {
       },
     });
   }
-  return cachedLiveAi;
+  return cachedV1BetaAi;
 }
 
-const SUPPORTED_LANGUAGES: Record<string, { label: string; nativeLabel: string }> = {
+const SUPPORTED_LANGUAGES: Record<
+  string,
+  { label: string; nativeLabel: string }
+> = {
   en: { label: "English", nativeLabel: "English" },
   fr: { label: "French", nativeLabel: "Français" },
   es: { label: "Spanish", nativeLabel: "Español" },
@@ -42,7 +67,7 @@ const SUPPORTED_LANGUAGES: Record<string, { label: string; nativeLabel: string }
 let resolvedMaleVoiceName = "Charon";
 
 async function resolveMaleProfessionalVoice(): Promise<string> {
-  const liveAi = getLiveAi();
+  const liveAi = getV1BetaAi();
   if (!liveAi) return resolvedMaleVoiceName;
   try {
     const { voices = [] } = await liveAi.voices.list({
@@ -77,7 +102,7 @@ function buildSystemInstruction(languageCode = "en"): string {
 
 VOICE & PERSONALITY:
 - You speak with a calm, articulate, executive, and warm male professional demeanor.
-- Keep spoken answers natural, concise, and tailored for real-time voice conversation (typically 2 to 4 clear sentences unless the listener asks for a detailed breakdown).
+- Keep spoken answers natural, concise, and tailored for real-time voice conversation (typically 2 to 4 clear sentences unless the listener asks for a detailed breakdown). Do not use markdown formatting, bullet points, or asterisks in your spoken text.
 - You speak English, French, Spanish, Portuguese, Albanian (Albanese), and Korean fluently.
 - The user's currently selected interface language is ${langInfo.label} (${langInfo.nativeLabel}). Greet and respond in ${langInfo.label} by default, and seamlessly switch if the speaker addresses you in English, French, Spanish, Portuguese, Albanian, or Korean.
 - Note clearly when asked: YOU (E.D.I.T.H.) speak all 6 languages fluently, while Erdoan's personal CV language proficiencies are French C2 (bilingual), Albanian C2 (bilingual), and English B2 (upper-intermediate).
@@ -121,15 +146,93 @@ RULES:
 - If a recruiter asks to contact Erdoan, share his email (Erdoan.sulimani94@gmail.com), phone (+33 6.34.43.81.46), or LinkedIn (linkedin.com/in/erdoan-sulimani).`;
 }
 
+interface HistoryMessage {
+  role: "user" | "model";
+  text: string;
+}
+
+async function generateEdithReplyAndSpeech(
+  userText: string,
+  languageCode: string,
+  history: HistoryMessage[]
+): Promise<{ replyText: string; audioWavBase64: string | null }> {
+  const ai = getAi();
+  const ttsAi = getV1BetaAi();
+  if (!ai || !ttsAi) {
+    throw new Error(
+      "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets."
+    );
+  }
+
+  const contents = [
+    ...history.slice(-10).map((turn) => ({
+      role: turn.role,
+      parts: [{ text: turn.text }],
+    })),
+    {
+      role: "user" as const,
+      parts: [{ text: userText }],
+    },
+  ];
+
+  const textResponse = await ai.models.generateContent({
+    model: "gemini-4-hydrogen",
+    contents,
+    config: {
+      systemInstruction: buildSystemInstruction(languageCode),
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
+
+  const replyText = (textResponse.text ?? "").trim();
+  if (!replyText) {
+    throw new Error("Model returned an empty response.");
+  }
+
+  let audioWavBase64: string | null = null;
+  try {
+    const ttsResponse = await ttsAi.models.generateContent({
+      model: "gemini-3.8-flash-lite-tts",
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: replyText,
+              speechMetadata: {
+                style: "Calm, articulate, executive male voice",
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: "Charon" },
+          },
+        },
+      },
+    });
+    audioWavBase64 =
+      ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data ?? null;
+  } catch (ttsErr) {
+    console.warn("TTS synthesis failed, returning text reply:", ttsErr);
+  }
+
+  return { replyText, audioWavBase64 };
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "12mb" }));
 
   const distPath = path.resolve(__dirname, "dist");
   const hasDist = fs.existsSync(path.join(distPath, "index.html"));
   const isProduction =
     process.env.NODE_ENV === "production" ||
-    (hasDist && process.env.npm_lifecycle_event === "start");
+    (hasDist && process.env.npm_lifecycle_event !== "dev");
 
   app.get("/api/health", (_req, res) => {
     res.json({
@@ -140,9 +243,99 @@ async function startServer() {
     });
   });
 
+  // HTTP fallback: text prompt -> Gemini reply + male WAV voice (works even if WebSocket upgrades are blocked)
+  app.post("/api/voice-turn", async (req, res) => {
+    try {
+      const { text, language = "en", history = [] } = req.body as {
+        text?: string;
+        language?: string;
+        history?: HistoryMessage[];
+      };
+      if (!text || !text.trim()) {
+        res.status(400).json({ error: "Missing prompt text." });
+        return;
+      }
+      const result = await generateEdithReplyAndSpeech(
+        text.trim(),
+        language,
+        Array.isArray(history) ? history : []
+      );
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Voice request failed.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // HTTP fallback: spoken audio WAV -> Gemini transcribe -> reply + male WAV voice
+  app.post("/api/voice-audio", async (req, res) => {
+    try {
+      const {
+        audioWavBase64,
+        language = "en",
+        history = [],
+      } = req.body as {
+        audioWavBase64?: string;
+        language?: string;
+        history?: HistoryMessage[];
+      };
+      if (!audioWavBase64) {
+        res.status(400).json({ error: "Missing audio payload." });
+        return;
+      }
+      const ai = getAi();
+      if (!ai) {
+        res.status(500).json({
+          error:
+            "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets.",
+        });
+        return;
+      }
+
+      const transcriptRes = await ai.models.generateContent({
+        model: "gemini-3.5-transcribe",
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/wav",
+                data: audioWavBase64,
+              },
+            },
+            {
+              text: "Transcribe the spoken speech accurately in its original language (English, French, Spanish, Portuguese, Albanian, or Korean). Output only the transcribed words; if there is only silence or background noise, return an empty string.",
+            },
+          ],
+        },
+      });
+
+      const userTranscript = (transcriptRes.text ?? "").trim();
+      if (!userTranscript) {
+        res.json({ userTranscript: "", replyText: "", audioWavBase64: null });
+        return;
+      }
+
+      const result = await generateEdithReplyAndSpeech(
+        userTranscript,
+        language,
+        Array.isArray(history) ? history : []
+      );
+      res.json({
+        userTranscript,
+        replyText: result.replyText,
+        audioWavBase64: result.audioWavBase64,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Audio voice turn failed.";
+      res.status(500).json({ error: message });
+    }
+  });
+
   if (isProduction) {
     app.use(express.static(distPath));
-    app.get("/{*splat}", (_req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   } else {
@@ -162,7 +355,7 @@ async function startServer() {
   });
 
   wss.on("connection", async (clientWs: WebSocket, req) => {
-    const liveAi = getLiveAi();
+    const liveAi = getV1BetaAi();
     if (!liveAi) {
       clientWs.send(
         JSON.stringify({
@@ -182,7 +375,6 @@ async function startServer() {
       null;
     let isClosed = false;
 
-    // Keep Cloud Run / proxy WebSocket connections alive across idle pauses
     const keepaliveTimer = setInterval(() => {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.ping();
@@ -332,8 +524,11 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`E.D.I.T.H. server running at http://0.0.0.0:${PORT} (${isProduction ? "production" : "development"})`);
-    // Resolve preset male voice in the background without blocking startup
+    console.log(
+      `E.D.I.T.H. server running at http://0.0.0.0:${PORT} (${
+        isProduction ? "production" : "development"
+      })`
+    );
     resolveMaleProfessionalVoice().catch(() => {});
   });
 }
