@@ -1,24 +1,34 @@
 import "dotenv/config";
 import express from "express";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
+import { GoogleGenAI, Modality, type LiveServerMessage } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Dedicated v1beta client for Gemini Live API (BidiGenerateContent) and voices.list
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+let cachedLiveAi: GoogleGenAI | null = null;
+
+function getLiveAi(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  if (!cachedLiveAi) {
+    cachedLiveAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedLiveAi;
+}
 
 const SUPPORTED_LANGUAGES: Record<string, { label: string; nativeLabel: string }> = {
   en: { label: "English", nativeLabel: "English" },
@@ -32,7 +42,8 @@ const SUPPORTED_LANGUAGES: Record<string, { label: string; nativeLabel: string }
 let resolvedMaleVoiceName = "Charon";
 
 async function resolveMaleProfessionalVoice(): Promise<string> {
-  if (!process.env.GEMINI_API_KEY) return resolvedMaleVoiceName;
+  const liveAi = getLiveAi();
+  if (!liveAi) return resolvedMaleVoiceName;
   try {
     const { voices = [] } = await liveAi.voices.list({
       type: ["prebuilt"],
@@ -42,7 +53,9 @@ async function resolveMaleProfessionalVoice(): Promise<string> {
     const preferredOrder = ["Charon", "Fenrir", "Orus", "Puck"];
     for (const candidate of preferredOrder) {
       const match = voices.find(
-        (v) => v.id === candidate || v.display_name === candidate
+        (v) =>
+          v.id?.toLowerCase() === candidate.toLowerCase() ||
+          v.display_name?.toLowerCase() === candidate.toLowerCase()
       );
       if (match?.id) {
         resolvedMaleVoiceName = match.id;
@@ -53,7 +66,7 @@ async function resolveMaleProfessionalVoice(): Promise<string> {
       resolvedMaleVoiceName = voices[0].id;
     }
   } catch (err) {
-    console.warn("Could not list voices, falling back to Charon:", err);
+    console.warn("Could not list voices, using default Charon:", err);
   }
   return resolvedMaleVoiceName;
 }
@@ -112,19 +125,22 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
-  // Resolve male preset voice once at boot
-  await resolveMaleProfessionalVoice();
+  const distPath = path.resolve(__dirname, "dist");
+  const hasDist = fs.existsSync(path.join(distPath, "index.html"));
+  const isProduction =
+    process.env.NODE_ENV === "production" ||
+    (hasDist && process.env.npm_lifecycle_event === "start");
 
   app.get("/api/health", (_req, res) => {
     res.json({
       ok: true,
       voice: resolvedMaleVoiceName,
       configured: Boolean(process.env.GEMINI_API_KEY),
+      mode: isProduction ? "production" : "development",
     });
   });
 
-  if (process.env.NODE_ENV === "production") {
-    const distPath = path.resolve(__dirname, "dist");
+  if (isProduction) {
     app.use(express.static(distPath));
     app.get("/{*splat}", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
@@ -141,8 +157,13 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: "/live" });
 
+  wss.on("error", (err) => {
+    console.error("WebSocketServer error:", err);
+  });
+
   wss.on("connection", async (clientWs: WebSocket, req) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const liveAi = getLiveAi();
+    if (!liveAi) {
       clientWs.send(
         JSON.stringify({
           type: "error",
@@ -150,21 +171,33 @@ async function startServer() {
             "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets.",
         })
       );
-      clientWs.close();
+      clientWs.close(1008, "Missing GEMINI_API_KEY");
       return;
     }
 
     const requestUrl = new URL(req.url || "/live", "http://localhost");
     const initialLang = requestUrl.searchParams.get("lang") || "en";
 
-    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null =
+      null;
     let isClosed = false;
+
+    // Keep Cloud Run / proxy WebSocket connections alive across idle pauses
+    const keepaliveTimer = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.ping();
+      }
+    }, 20000);
 
     const sendSafe = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify(payload));
       }
     };
+
+    clientWs.on("error", (err) => {
+      console.error("Client WebSocket error:", err);
+    });
 
     try {
       liveSession = await liveAi.live.connect({
@@ -247,7 +280,8 @@ async function startServer() {
           ? err.message
           : "Unable to initialize Gemini Live session.";
       sendSafe({ type: "error", message });
-      clientWs.close();
+      clientWs.close(1011, "Live session initialization failed");
+      clearInterval(keepaliveTimer);
       return;
     }
 
@@ -286,6 +320,7 @@ async function startServer() {
 
     clientWs.on("close", () => {
       isClosed = true;
+      clearInterval(keepaliveTimer);
       try {
         liveSession?.close();
       } catch {
@@ -297,7 +332,9 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT) || 3000;
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`E.D.I.T.H. server running at http://0.0.0.0:${PORT}`);
+    console.log(`E.D.I.T.H. server running at http://0.0.0.0:${PORT} (${isProduction ? "production" : "development"})`);
+    // Resolve preset male voice in the background without blocking startup
+    resolveMaleProfessionalVoice().catch(() => {});
   });
 }
 

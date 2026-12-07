@@ -16,6 +16,8 @@ export default function App() {
   const {
     connectionState,
     isMuted,
+    hasMicrophone,
+    micNotice,
     isSpeaking,
     activeVoice,
     language,
@@ -64,6 +66,8 @@ export default function App() {
       : connectionState === "connected"
       ? isSpeaking
         ? `Speaking (${selectedLanguage.label})`
+        : !hasMicrophone
+        ? `Ready for prompts (${selectedLanguage.label})`
         : isMuted
         ? "Microphone muted"
         : `Listening in ${selectedLanguage.label}`
@@ -228,7 +232,7 @@ export default function App() {
                       : "Speak with E.D.I.T.H."}
                   </button>
 
-                  {connectionState === "connected" && (
+                  {connectionState === "connected" && hasMicrophone && (
                     <button
                       type="button"
                       onClick={toggleMute}
@@ -309,6 +313,13 @@ export default function App() {
                 outputLevel={outputLevel}
                 onToggleSession={handleToggleSession}
               />
+
+              {/* Notice when microphone is unavailable */}
+              {micNotice && !errorMessage && (
+                <div className="mb-4 px-4 py-2.5 rounded-xl bg-blue-950/50 border border-blue-200/20 text-xs text-blue-100/85 leading-relaxed">
+                  {micNotice}
+                </div>
+              )}
 
               {/* Error banner when key/mic/network fails */}
               {errorMessage && (
