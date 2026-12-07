@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LanguageOption } from "../data/erdoanProfile";
+import {
+  generateStandaloneEdithReply,
+  getBcp47ForLanguage,
+} from "../utils/edithOfflineResponder";
 
 export type LiveConnectionState =
   | "idle"
@@ -7,7 +11,7 @@ export type LiveConnectionState =
   | "connected"
   | "error";
 
-export type TransportMode = "websocket" | "http";
+export type TransportMode = "websocket" | "http" | "standalone";
 
 export interface TranscriptEntry {
   id: string;
@@ -15,6 +19,31 @@ export interface TranscriptEntry {
   text: string;
   timestamp: string;
 }
+
+interface SpeechRecognitionResultEvent {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: {
+      isFinal: boolean;
+      0: { transcript: string };
+    };
+  };
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 const WORKLET_PROCESSOR_CODE = `
 class PcmCaptureProcessor extends AudioWorkletProcessor {
@@ -64,6 +93,19 @@ function unlockAudioContextSync(ctx: AudioContext): void {
   }
 }
 
+function unlockSpeechSynthesisSync(): void {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.getVoices();
+    const warmup = new SpeechSynthesisUtterance("");
+    warmup.volume = 0;
+    window.speechSynthesis.speak(warmup);
+  } catch {
+    // Ignore if speechSynthesis is restricted
+  }
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunkSize = 0x8000;
@@ -101,9 +143,9 @@ function encodeFloat32ArrayToWavBase64(
   view.setUint32(4, 36 + numSamples * 2, true);
   writeString(8, "WAVE");
   writeString(12, "fmt ");
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, 1, true); // mono
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -174,6 +216,39 @@ function formatTime(): string {
   });
 }
 
+function selectMaleVoice(
+  voices: SpeechSynthesisVoice[],
+  bcp47: string
+): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+  const baseLang = bcp47.split("-")[0].toLowerCase();
+  const langMatches = voices.filter((v) =>
+    v.lang.toLowerCase().startsWith(baseLang)
+  );
+  const pool = langMatches.length > 0 ? langMatches : voices;
+
+  const maleHints =
+    /\b(male|homme|masculin|daniel|thomas|paul|henri|nicolas|antoine|jorge|diego|pablo|enrique|duarte|cristiano|luciano|alex|aaron|arthur|oliver|david|mark|george|ryan|guy|andrew|christopher|eric|liam|minho|hyun|joon|inyoung|arben|ilir)\b/i;
+  const femaleHints =
+    /\b(female|femme|féminin|samantha|victoria|amelie|amélie|audrey|marie|aurelie|aurélie|monica|paulina|lucia|joana|helena|yuna|sora|karen|kate|serena|aria|jenny|zira|hazel|susan|heera|hortense|julie|celine|céline)\b/i;
+
+  const exactMale = pool.find((v) => maleHints.test(v.name));
+  if (exactMale) return exactMale;
+
+  const nonFemale = pool.find((v) => !femaleHints.test(v.name));
+  if (nonFemale) return nonFemale;
+
+  return pool[0];
+}
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
 export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const [connectionState, setConnectionState] =
     useState<LiveConnectionState>("idle");
@@ -207,11 +282,17 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   const rafRef = useRef<number | null>(null);
   const transcriptRef = useRef<TranscriptEntry[]>([]);
 
-  // HTTP VAD buffer state (used only when WebSocket upgrades are unavailable)
+  // HTTP VAD buffer state
   const vadBufferRef = useRef<Float32Array[]>([]);
   const vadIsCapturingRef = useRef<boolean>(false);
   const vadLastSpeechAtRef = useRef<number>(0);
   const httpInFlightRef = useRef<boolean>(false);
+
+  // Standalone browser voice refs
+  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const speechActiveStandaloneRef = useRef<boolean>(false);
 
   const currentUserTurnIdRef = useRef<string | null>(null);
   const currentEdithTurnIdRef = useRef<string | null>(null);
@@ -219,6 +300,20 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
   useEffect(() => {
     transcriptRef.current = transcript;
   }, [transcript]);
+
+  // Preload browser speech synthesis voices
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      if (list.length > 0) voicesRef.current = list;
+    };
+    loadVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", loadVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
+    };
+  }, []);
 
   const setConnState = useCallback((next: LiveConnectionState) => {
     connectionStateRef.current = next;
@@ -240,9 +335,34 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     }
     activeSourcesRef.current.clear();
     nextStartTimeRef.current = 0;
+
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
+    }
+    utteranceRef.current = null;
+    speechActiveStandaloneRef.current = false;
     isSpeakingRef.current = false;
     setIsSpeaking(false);
     setOutputLevel(0);
+  }, []);
+
+  const stopRecognition = useCallback(() => {
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // Ignore
+      }
+    }
   }, []);
 
   const cleanupResources = useCallback(() => {
@@ -252,6 +372,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     }
 
     stopPlaybackQueue();
+    stopRecognition();
 
     if (workletNodeRef.current) {
       try {
@@ -312,7 +433,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     setIsSpeaking(false);
     currentUserTurnIdRef.current = null;
     currentEdithTurnIdRef.current = null;
-  }, [stopPlaybackQueue]);
+  }, [stopPlaybackQueue, stopRecognition]);
 
   useEffect(() => {
     return () => {
@@ -363,6 +484,174 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       });
     },
     []
+  );
+
+  const speakStandaloneText = useCallback(
+    (text: string, langCode: LanguageOption["code"]) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        return;
+      }
+
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
+
+      const bcp47 = getBcp47ForLanguage(langCode);
+      const voices =
+        voicesRef.current.length > 0
+          ? voicesRef.current
+          : window.speechSynthesis.getVoices();
+      if (voices.length > 0) voicesRef.current = voices;
+
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = bcp47;
+      utterance.pitch = 0.9;
+      utterance.rate = 0.98;
+      utterance.volume = 1;
+
+      const maleVoice = selectMaleVoice(voices, bcp47);
+      if (maleVoice) {
+        utterance.voice = maleVoice;
+      }
+
+      utteranceRef.current = utterance;
+      let finished = false;
+      let safetyTimer: number | null = null;
+
+      const finishSpeech = () => {
+        if (finished) return;
+        finished = true;
+        if (safetyTimer !== null) {
+          window.clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        if (utteranceRef.current === utterance) {
+          utteranceRef.current = null;
+        }
+        speechActiveStandaloneRef.current = false;
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        setOutputLevel(0);
+      };
+
+      utterance.onstart = () => {
+        speechActiveStandaloneRef.current = true;
+        isSpeakingRef.current = true;
+        setIsSpeaking(true);
+      };
+
+      utterance.onend = finishSpeech;
+      utterance.onerror = finishSpeech;
+
+      // Small delay after cancel() avoids Chrome silently dropping utterances
+      window.setTimeout(() => {
+        if (connectionStateRef.current !== "connected") return;
+        try {
+          safetyTimer = window.setTimeout(
+            finishSpeech,
+            Math.min(20000, Math.max(4500, text.length * 85))
+          );
+          window.speechSynthesis.speak(utterance);
+          speechActiveStandaloneRef.current = true;
+          isSpeakingRef.current = true;
+          setIsSpeaking(true);
+        } catch {
+          finishSpeech();
+        }
+      }, 45);
+    },
+    []
+  );
+
+  const handleStandalonePrompt = useCallback(
+    (userText: string) => {
+      const { replyText, replyLang } = generateStandaloneEdithReply(
+        userText,
+        languageRef.current
+      );
+      currentUserTurnIdRef.current = null;
+      currentEdithTurnIdRef.current = null;
+      appendTranscriptDelta("edith", replyText);
+      speakStandaloneText(replyText, replyLang);
+    },
+    [appendTranscriptDelta, speakStandaloneText]
+  );
+
+  const startStandaloneRecognition = useCallback(
+    (langCode: LanguageOption["code"]) => {
+      const Ctor = getSpeechRecognitionCtor();
+      if (!Ctor) return false;
+
+      stopRecognition();
+
+      const rec = new Ctor();
+      rec.lang = getBcp47ForLanguage(langCode);
+      rec.continuous = true;
+      rec.interimResults = false;
+
+      rec.onresult = (event) => {
+        if (isMutedRef.current || isSpeakingRef.current) return;
+        let spoken = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) {
+            spoken += event.results[i][0].transcript;
+          }
+        }
+        const cleaned = spoken.trim();
+        if (!cleaned) return;
+
+        currentUserTurnIdRef.current = null;
+        appendTranscriptDelta("user", cleaned);
+        handleStandalonePrompt(cleaned);
+      };
+
+      rec.onerror = (event) => {
+        if (
+          event.error === "not-allowed" ||
+          event.error === "service-not-allowed"
+        ) {
+          setHasMicrophone(false);
+          setMicNotice(
+            "Microphone access declined — click any prompt or type below to hear E.D.I.T.H. speak."
+          );
+          stopRecognition();
+        }
+      };
+
+      rec.onend = () => {
+        // Keep listening continuously while session remains connected in standalone mode
+        if (
+          connectionStateRef.current === "connected" &&
+          transportModeRef.current === "standalone" &&
+          recognitionRef.current === rec
+        ) {
+          window.setTimeout(() => {
+            if (
+              connectionStateRef.current === "connected" &&
+              recognitionRef.current === rec
+            ) {
+              try {
+                rec.start();
+              } catch {
+                // Ignore if already started
+              }
+            }
+          }, 250);
+        }
+      };
+
+      recognitionRef.current = rec;
+      try {
+        rec.start();
+        return true;
+      } catch {
+        recognitionRef.current = null;
+        return false;
+      }
+    },
+    [appendTranscriptDelta, handleStandalonePrompt, stopRecognition]
   );
 
   const playPcmAudioChunk = useCallback((base64Audio: string) => {
@@ -435,7 +724,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
 
       source.start(0);
     } catch {
-      // Fallback to HTMLAudioElement if decodeAudioData fails
       try {
         const audio = new Audio(`data:audio/wav;base64,${base64Wav}`);
         isSpeakingRef.current = true;
@@ -465,7 +753,12 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     async <T extends Record<string, unknown>>(
       url: string,
       init?: RequestInit
-    ): Promise<{ ok: boolean; status: number; data: T | null; isHtmlOrText404: boolean }> => {
+    ): Promise<{
+      ok: boolean;
+      status: number;
+      data: T | null;
+      isStatic404: boolean;
+    }> => {
       const res = await fetch(url, init);
       const rawText = await res.text();
       try {
@@ -474,14 +767,14 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           ok: res.ok,
           status: res.status,
           data: parsed,
-          isHtmlOrText404: false,
+          isStatic404: false,
         };
       } catch {
         return {
           ok: false,
           status: res.status,
           data: null,
-          isHtmlOrText404: res.status === 404 || rawText.includes("The page"),
+          isStatic404: true,
         };
       }
     },
@@ -507,10 +800,10 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           }),
         });
 
-        if (result.isHtmlOrText404 || !result.data) {
-          throw new Error(
-            "The voice backend server is not reachable on this URL (404). Make sure the app is running as a full-stack server (node server.ts) rather than static-only hosting."
-          );
+        if (result.isStatic404 || !result.data) {
+          setMode("standalone");
+          handleStandalonePrompt(text);
+          return;
         }
 
         if (!result.ok) {
@@ -529,13 +822,22 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         }
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : "Voice turn failed. Please retry.";
+          err instanceof Error
+            ? err.message
+            : "Voice turn failed. Please retry.";
         setErrorMessage(msg);
       } finally {
         httpInFlightRef.current = false;
       }
     },
-    [appendTranscriptDelta, buildHistoryPayload, playWavAudio, safeFetchJson]
+    [
+      appendTranscriptDelta,
+      buildHistoryPayload,
+      handleStandalonePrompt,
+      playWavAudio,
+      safeFetchJson,
+      setMode,
+    ]
   );
 
   const flushVadUtterance = useCallback(async () => {
@@ -547,7 +849,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
 
     let totalLen = 0;
     for (const c of chunks) totalLen += c.length;
-    // Ignore tiny clicks (< 0.35s at 16kHz)
     if (totalLen < 5600) return;
 
     const merged = new Float32Array(totalLen);
@@ -576,10 +877,9 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         }),
       });
 
-      if (result.isHtmlOrText404 || !result.data) {
-        throw new Error(
-          "The voice backend server is not reachable on this URL (404)."
-        );
+      if (result.isStatic404 || !result.data) {
+        setMode("standalone");
+        return;
       }
 
       if (!result.ok) {
@@ -606,7 +906,13 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     } finally {
       httpInFlightRef.current = false;
     }
-  }, [appendTranscriptDelta, buildHistoryPayload, playWavAudio, safeFetchJson]);
+  }, [
+    appendTranscriptDelta,
+    buildHistoryPayload,
+    playWavAudio,
+    safeFetchJson,
+    setMode,
+  ]);
 
   const setupMicPipeline = useCallback(
     async (inputCtx: AudioContext, stream: MediaStream) => {
@@ -618,8 +924,11 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           return;
         }
 
-        // Prevent echo loop in HTTP mode while E.D.I.T.H. is speaking
-        if (transportModeRef.current === "http" && isSpeakingRef.current) {
+        if (
+          (transportModeRef.current === "http" ||
+            transportModeRef.current === "standalone") &&
+          isSpeakingRef.current
+        ) {
           setInputLevel(0);
           return;
         }
@@ -630,6 +939,11 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         }
         const rms = Math.sqrt(sum / rawChannel.length);
         setInputLevel(Math.min(1, rms * 4.5));
+
+        if (transportModeRef.current === "standalone") {
+          // SpeechRecognition handles transcription in standalone mode; RMS drives visual orb
+          return;
+        }
 
         const pcm16k = resampleTo16kHz(rawChannel, inputCtx.sampleRate);
 
@@ -643,7 +957,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           return;
         }
 
-        // HTTP Voice Mode: simple energy VAD to segment spoken turns
+        // HTTP Voice Mode VAD
         const now = performance.now();
         if (rms > 0.018) {
           vadIsCapturingRef.current = true;
@@ -653,7 +967,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         if (vadIsCapturingRef.current) {
           vadBufferRef.current.push(pcm16k);
           const silenceDuration = now - vadLastSpeechAtRef.current;
-          // Flush after 1.1s of silence or max ~12s utterance
           if (silenceDuration > 1100 || vadBufferRef.current.length > 96) {
             void flushVadUtterance();
           }
@@ -717,13 +1030,14 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       setMicNotice(null);
       setConnState("connecting");
 
-      // Synchronously unlock AudioContext on user gesture BEFORE any await
+      // Synchronously unlock Web Audio and SpeechSynthesis on the user's click gesture
       const outputCtx = createAudioContext(24000);
       const inputCtx = createAudioContext(16000);
       unlockAudioContextSync(outputCtx);
       if (inputCtx.state === "suspended") {
         inputCtx.resume().catch(() => {});
       }
+      unlockSpeechSynthesisSync();
 
       outputCtxRef.current = outputCtx;
       inputCtxRef.current = inputCtx;
@@ -744,6 +1058,11 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           }
           const rms = Math.sqrt(sum / dataArray.length);
           setOutputLevel(Math.min(1, rms * 3.5));
+        } else if (speechActiveStandaloneRef.current) {
+          const t = performance.now() * 0.008;
+          const synthetic =
+            0.35 + Math.abs(Math.sin(t) * Math.cos(t * 1.7)) * 0.45;
+          setOutputLevel(synthetic);
         } else {
           setOutputLevel(0);
         }
@@ -779,19 +1098,35 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         );
       }
 
-      const activateHttpFallback = async () => {
+      const activateStandaloneMode = async () => {
+        setMode("standalone");
+        setConnState("connected");
+        await outputCtx.resume().catch(() => {});
+        if (stream) {
+          await inputCtx.resume().catch(() => {});
+          await setupMicPipeline(inputCtx, stream);
+          const recStarted = startStandaloneRecognition(languageRef.current);
+          if (!recStarted) {
+            setMicNotice(
+              "Live speech recognition is limited in this browser — type a message or click any prompt below to hear E.D.I.T.H. speak."
+            );
+          }
+        }
+        if (optionalInitialPrompt) {
+          handleStandalonePrompt(optionalInitialPrompt);
+        }
+      };
+
+      const activateHttpOrStandaloneFallback = async () => {
         try {
           const health = await safeFetchJson<{
             ok?: boolean;
             configured?: boolean;
           }>("/api/health");
 
-          if (health.isHtmlOrText404 || !health.data?.ok) {
-            setErrorMessage(
-              "The backend voice server is unavailable on this static URL (404). Open the full-stack app URL or deploy with the Node server (npm start) to enable E.D.I.T.H.'s voice."
-            );
-            setConnState("error");
-            cleanupResources();
+          // If static-only host returns 404/HTML, seamlessly engage browser standalone voice mode
+          if (health.isStatic404 || !health.data?.ok) {
+            await activateStandaloneMode();
             return;
           }
 
@@ -804,11 +1139,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
             return;
           }
         } catch {
-          setErrorMessage(
-            "Unable to reach the E.D.I.T.H. voice server. Please check your connection and try again."
-          );
-          setConnState("error");
-          cleanupResources();
+          await activateStandaloneMode();
           return;
         }
 
@@ -824,7 +1155,6 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         }
       };
 
-      // Try real-time Gemini Live WebSocket first; if deployment proxy blocks WS, fall back seamlessly to HTTP voice mode
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       let ws: WebSocket;
       try {
@@ -832,27 +1162,27 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           `${protocol}//${window.location.host}/live?lang=${languageRef.current}`
         );
       } catch {
-        await activateHttpFallback();
+        await activateHttpOrStandaloneFallback();
         return;
       }
 
       wsRef.current = ws;
       let receivedReady = false;
       let receivedServerError = false;
-      let switchedToHttp = false;
+      let switchedFallback = false;
 
       const wsTimeout = window.setTimeout(() => {
-        if (!receivedReady && !receivedServerError && !switchedToHttp) {
-          switchedToHttp = true;
+        if (!receivedReady && !receivedServerError && !switchedFallback) {
+          switchedFallback = true;
           try {
             ws.close();
           } catch {
             // Ignore
           }
           wsRef.current = null;
-          void activateHttpFallback();
+          void activateHttpOrStandaloneFallback();
         }
-      }, 4500);
+      }, 3500);
 
       ws.onmessage = async (event) => {
         const msg = JSON.parse(event.data) as {
@@ -910,27 +1240,25 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
 
       ws.onerror = () => {
         window.clearTimeout(wsTimeout);
-        if (!receivedReady && !receivedServerError && !switchedToHttp) {
-          switchedToHttp = true;
+        if (!receivedReady && !receivedServerError && !switchedFallback) {
+          switchedFallback = true;
           wsRef.current = null;
-          void activateHttpFallback();
+          void activateHttpOrStandaloneFallback();
           return;
         }
         receivedServerError = true;
-        setErrorMessage(
-          "Voice connection was interrupted. Please retry."
-        );
+        setErrorMessage("Voice connection was interrupted. Please retry.");
         setConnState("error");
         cleanupResources();
       };
 
       ws.onclose = (event) => {
         window.clearTimeout(wsTimeout);
-        if (switchedToHttp) return;
+        if (switchedFallback) return;
         if (!receivedReady && !receivedServerError) {
-          switchedToHttp = true;
+          switchedFallback = true;
           wsRef.current = null;
-          void activateHttpFallback();
+          void activateHttpOrStandaloneFallback();
           return;
         }
         if (
@@ -951,12 +1279,14 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     [
       appendTranscriptDelta,
       cleanupResources,
+      handleStandalonePrompt,
       playPcmAudioChunk,
       safeFetchJson,
       sendHttpTextTurn,
       setConnState,
       setMode,
       setupMicPipeline,
+      startStandaloneRecognition,
       stopPlaybackQueue,
     ]
   );
@@ -975,19 +1305,28 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     });
   }, []);
 
-  const changeLanguage = useCallback((nextLang: LanguageOption["code"]) => {
-    setLanguage(nextLang);
-    languageRef.current = nextLang;
-    if (
-      transportModeRef.current === "websocket" &&
-      wsRef.current &&
-      wsRef.current.readyState === WebSocket.OPEN
-    ) {
-      wsRef.current.send(
-        JSON.stringify({ type: "language", language: nextLang })
-      );
-    }
-  }, []);
+  const changeLanguage = useCallback(
+    (nextLang: LanguageOption["code"]) => {
+      setLanguage(nextLang);
+      languageRef.current = nextLang;
+      if (
+        transportModeRef.current === "websocket" &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(
+          JSON.stringify({ type: "language", language: nextLang })
+        );
+      } else if (
+        connectionStateRef.current === "connected" &&
+        transportModeRef.current === "standalone" &&
+        mediaStreamRef.current
+      ) {
+        startStandaloneRecognition(nextLang);
+      }
+    },
+    [startStandaloneRecognition]
+  );
 
   const sendTextPrompt = useCallback(
     (text: string) => {
@@ -1031,6 +1370,22 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           },
         ]);
         void sendHttpTextTurn(trimmed);
+      } else if (
+        connectionStateRef.current === "connected" &&
+        transportModeRef.current === "standalone"
+      ) {
+        currentUserTurnIdRef.current = null;
+        currentEdithTurnIdRef.current = null;
+        setTranscript((prev) => [
+          ...prev,
+          {
+            id: `user-${Date.now()}`,
+            speaker: "user",
+            text: trimmed,
+            timestamp: formatTime(),
+          },
+        ]);
+        handleStandalonePrompt(trimmed);
       } else {
         setTranscript((prev) => [
           ...prev,
@@ -1044,7 +1399,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         void connect(trimmed);
       }
     },
-    [connect, sendHttpTextTurn]
+    [connect, handleStandalonePrompt, sendHttpTextTurn]
   );
 
   const clearTranscript = useCallback(() => {
