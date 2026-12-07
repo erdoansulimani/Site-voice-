@@ -461,12 +461,43 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     }));
   }, []);
 
+  const safeFetchJson = useCallback(
+    async <T extends Record<string, unknown>>(
+      url: string,
+      init?: RequestInit
+    ): Promise<{ ok: boolean; status: number; data: T | null; isHtmlOrText404: boolean }> => {
+      const res = await fetch(url, init);
+      const rawText = await res.text();
+      try {
+        const parsed = JSON.parse(rawText) as T;
+        return {
+          ok: res.ok,
+          status: res.status,
+          data: parsed,
+          isHtmlOrText404: false,
+        };
+      } catch {
+        return {
+          ok: false,
+          status: res.status,
+          data: null,
+          isHtmlOrText404: res.status === 404 || rawText.includes("The page"),
+        };
+      }
+    },
+    []
+  );
+
   const sendHttpTextTurn = useCallback(
     async (text: string) => {
       if (httpInFlightRef.current) return;
       httpInFlightRef.current = true;
       try {
-        const res = await fetch("/api/voice-turn", {
+        const result = await safeFetchJson<{
+          replyText?: string;
+          audioWavBase64?: string | null;
+          error?: string;
+        }>("/api/voice-turn", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -475,21 +506,26 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
             history: buildHistoryPayload(),
           }),
         });
-        const data = (await res.json()) as {
-          replyText?: string;
-          audioWavBase64?: string | null;
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.error || `HTTP ${res.status}`);
+
+        if (result.isHtmlOrText404 || !result.data) {
+          throw new Error(
+            "The voice backend server is not reachable on this URL (404). Make sure the app is running as a full-stack server (node server.ts) rather than static-only hosting."
+          );
         }
-        if (data.replyText) {
+
+        if (!result.ok) {
+          throw new Error(
+            result.data.error || `Server error (HTTP ${result.status}).`
+          );
+        }
+
+        if (result.data.replyText) {
           currentUserTurnIdRef.current = null;
           currentEdithTurnIdRef.current = null;
-          appendTranscriptDelta("edith", data.replyText);
+          appendTranscriptDelta("edith", result.data.replyText);
         }
-        if (data.audioWavBase64) {
-          await playWavAudio(data.audioWavBase64);
+        if (result.data.audioWavBase64) {
+          await playWavAudio(result.data.audioWavBase64);
         }
       } catch (err) {
         const msg =
@@ -499,7 +535,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
         httpInFlightRef.current = false;
       }
     },
-    [appendTranscriptDelta, buildHistoryPayload, playWavAudio]
+    [appendTranscriptDelta, buildHistoryPayload, playWavAudio, safeFetchJson]
   );
 
   const flushVadUtterance = useCallback(async () => {
@@ -525,7 +561,12 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     httpInFlightRef.current = true;
 
     try {
-      const res = await fetch("/api/voice-audio", {
+      const result = await safeFetchJson<{
+        userTranscript?: string;
+        replyText?: string;
+        audioWavBase64?: string | null;
+        error?: string;
+      }>("/api/voice-audio", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -534,25 +575,29 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
           history: buildHistoryPayload(),
         }),
       });
-      const data = (await res.json()) as {
-        userTranscript?: string;
-        replyText?: string;
-        audioWavBase64?: string | null;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+
+      if (result.isHtmlOrText404 || !result.data) {
+        throw new Error(
+          "The voice backend server is not reachable on this URL (404)."
+        );
       }
-      if (data.userTranscript) {
+
+      if (!result.ok) {
+        throw new Error(
+          result.data.error || `Server error (HTTP ${result.status}).`
+        );
+      }
+
+      if (result.data.userTranscript) {
         currentUserTurnIdRef.current = null;
-        appendTranscriptDelta("user", data.userTranscript);
+        appendTranscriptDelta("user", result.data.userTranscript);
       }
-      if (data.replyText) {
+      if (result.data.replyText) {
         currentEdithTurnIdRef.current = null;
-        appendTranscriptDelta("edith", data.replyText);
+        appendTranscriptDelta("edith", result.data.replyText);
       }
-      if (data.audioWavBase64) {
-        await playWavAudio(data.audioWavBase64);
+      if (result.data.audioWavBase64) {
+        await playWavAudio(result.data.audioWavBase64);
       }
     } catch (err) {
       const msg =
@@ -561,7 +606,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
     } finally {
       httpInFlightRef.current = false;
     }
-  }, [appendTranscriptDelta, buildHistoryPayload, playWavAudio]);
+  }, [appendTranscriptDelta, buildHistoryPayload, playWavAudio, safeFetchJson]);
 
   const setupMicPipeline = useCallback(
     async (inputCtx: AudioContext, stream: MediaStream) => {
@@ -735,6 +780,38 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       }
 
       const activateHttpFallback = async () => {
+        try {
+          const health = await safeFetchJson<{
+            ok?: boolean;
+            configured?: boolean;
+          }>("/api/health");
+
+          if (health.isHtmlOrText404 || !health.data?.ok) {
+            setErrorMessage(
+              "The backend voice server is unavailable on this static URL (404). Open the full-stack app URL or deploy with the Node server (npm start) to enable E.D.I.T.H.'s voice."
+            );
+            setConnState("error");
+            cleanupResources();
+            return;
+          }
+
+          if (health.data.configured === false) {
+            setErrorMessage(
+              "GEMINI_API_KEY is not configured in this deployment. Add your key in Settings > Secrets."
+            );
+            setConnState("error");
+            cleanupResources();
+            return;
+          }
+        } catch {
+          setErrorMessage(
+            "Unable to reach the E.D.I.T.H. voice server. Please check your connection and try again."
+          );
+          setConnState("error");
+          cleanupResources();
+          return;
+        }
+
         setMode("http");
         setConnState("connected");
         await outputCtx.resume().catch(() => {});
@@ -875,6 +952,7 @@ export function useEdithLive(initialLang: LanguageOption["code"] = "en") {
       appendTranscriptDelta,
       cleanupResources,
       playPcmAudioChunk,
+      safeFetchJson,
       sendHttpTextTurn,
       setConnState,
       setMode,
